@@ -2,8 +2,9 @@
  * opsec.h — shared layer
  *   prng  sha1 sha256  AES-256  ECDH P-256
  *   websocket framing (random mask + padding + fragmentation)
- *   encrypted message codec  SOCKS5 request parser
- * Windows: ws2_32 + bcrypt + user32.   POSIX: -lcrypto -lpthread
+ *   encrypted message codec  SOCKS5 request parser  UDP helpers
+ *   remote (reverse listener) descriptor codec
+ * Windows: ws2_32 + bcrypt + user32.   POSIX: -lpthread
  * ==========================================================================*/
 #ifndef OPSEC_H
 #define OPSEC_H
@@ -26,9 +27,6 @@
     #ifndef _DARWIN_C_SOURCE
       #define _DARWIN_C_SOURCE
     #endif
-  #endif
-  #ifndef OPENSSL_SUPPRESS_DEPRECATED
-    #define OPENSSL_SUPPRESS_DEPRECATED
   #endif
 #endif
 
@@ -86,12 +84,8 @@
   #include <arpa/inet.h>
   #include <netdb.h>
   #include <unistd.h>
+  #include <fcntl.h>
   #include <pthread.h>
-  #include <openssl/ec.h>
-  #include <openssl/ecdh.h>
-  #include <openssl/bn.h>
-  #include <openssl/obj_mac.h>
-  #include <openssl/rand.h>
   typedef int sock_t;
   #define INVALID_SOCK (-1)
   #define CLOSE_SOCKET(s) close(s)
@@ -205,12 +199,28 @@ UNUSED_FN static inline uint32_t prng32(uint64_t *st) {
     return (uint32_t)(z >> 32);
 }
 
+#ifndef _WIN32
+UNUSED_FN static inline int posix_rand_bytes(unsigned char *out, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, out + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); return -1; }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+#endif
+
 UNUSED_FN static inline void prng_seed(uint64_t *st) {
     uint64_t r = 0;
 #ifdef _WIN32
     BCryptGenRandom(NULL, (PUCHAR)&r, sizeof(r), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 #else
-    if (RAND_bytes((unsigned char *)&r, sizeof(r)) != 1) r = 0;
+    if (posix_rand_bytes((unsigned char *)&r, sizeof(r)) != 0) r = 0;
 #endif
     uint64_t s = r
                ^ mono_ms()
@@ -306,7 +316,7 @@ UNUSED_FN static inline void sha1(const unsigned char *msg, size_t len, unsigned
     for (int i = 0; i < 5; i++) {
         out[i*4]   = (unsigned char)(h[i] >> 24);
         out[i*4+1] = (unsigned char)(h[i] >> 16);
-        out[i*4+2] = (unsigned char)(h[i] >> 8);
+        out[i*4+2] = (unsigned char)(h[i] >>  8);
         out[i*4+3] = (unsigned char)(h[i]);
     }
     free(buf);
@@ -360,7 +370,7 @@ UNUSED_FN static inline void sha256(const unsigned char *msg, size_t len, unsign
     for (int i = 0; i < 8; i++) {
         out[i*4]   = (unsigned char)(h[i] >> 24);
         out[i*4+1] = (unsigned char)(h[i] >> 16);
-        out[i*4+2] = (unsigned char)(h[i] >> 8);
+        out[i*4+2] = (unsigned char)(h[i] >>  8);
         out[i*4+3] = (unsigned char)(h[i]);
     }
     free(buf);
@@ -528,7 +538,6 @@ UNUSED_FN static inline int ec_gen(unsigned char *priv, int privMax, int *privLe
     s = BCryptFinalizeKeyPair(kh, 0);
     if (!BCRYPT_SUCCESS(s)) { EC_DIAG("[ec] final: 0x%08lx\n", (unsigned long)s); goto out; }
 
-    /* private blob: query the exact size, then export */
     DWORD plen = 0;
     s = BCryptExportKey(kh, NULL, BCRYPT_ECCPRIVATE_BLOB, NULL, 0, &plen, 0);
     if (!BCRYPT_SUCCESS(s) || plen == 0 || (int)plen > privMax) {
@@ -544,7 +553,6 @@ UNUSED_FN static inline int ec_gen(unsigned char *priv, int privMax, int *privLe
         goto out;
     }
 
-    /* public blob: X|Y are the trailing 64 bytes at any header size */
     DWORD cb = 0;
     s = BCryptExportKey(kh, NULL, BCRYPT_ECCPUBLIC_BLOB, NULL, 0, &cb, 0);
     if (!BCRYPT_SUCCESS(s) || cb < 68) {
@@ -632,28 +640,315 @@ out:
     return rc;
 }
 
-#else  /* OpenSSL */
+#else  /* Pure-C NIST P-256 (secp256r1) ECDH */
+
+static const uint32_t P256_P[8] = {
+    0xffffffffu, 0xffffffffu, 0xffffffffu, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu
+};
+static const uint32_t P256_B[8] = {
+    0x27d2604bu, 0x3bce3c3eu, 0xcc53b0f6u, 0x651d06b0u,
+    0x769886bcu, 0xb3ebbd55u, 0xaa3a93e7u, 0x5ac635d8u
+};
+static const uint32_t P256_N[8] = {
+    0xfc632551u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu,
+    0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu
+};
+static const uint32_t P256_GX[8] = {
+    0xd898c296u, 0xf4a13945u, 0x2deb33a0u, 0x77037d81u,
+    0x63a440f2u, 0xf8bce6e5u, 0xe12c4247u, 0x6b17d1f2u
+};
+static const uint32_t P256_GY[8] = {
+    0x37bf51f5u, 0xcbb64068u, 0x6b315eceu, 0x2bce3357u,
+    0x7c0f9e16u, 0x8ee7eb4au, 0xfe1a7f9bu, 0x4fe342e2u
+};
+static const uint32_t P256_PM2[8] = {
+    0xfffffffdu, 0xffffffffu, 0xffffffffu, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu
+};
+
+UNUSED_FN static inline void p256_from_be(uint32_t out[8], const unsigned char in[32]) {
+    for (int i = 0; i < 8; i++) {
+        int off = (7 - i) * 4;
+        out[i] = ((uint32_t)in[off] << 24) | ((uint32_t)in[off + 1] << 16) |
+                 ((uint32_t)in[off + 2] << 8) | (uint32_t)in[off + 3];
+    }
+}
+
+UNUSED_FN static inline void p256_to_be(unsigned char out[32], const uint32_t in[8]) {
+    for (int i = 0; i < 8; i++) {
+        int off = (7 - i) * 4;
+        out[off]     = (unsigned char)(in[i] >> 24);
+        out[off + 1] = (unsigned char)(in[i] >> 16);
+        out[off + 2] = (unsigned char)(in[i] >>  8);
+        out[off + 3] = (unsigned char)(in[i]);
+    }
+}
+
+UNUSED_FN static inline int p256_is_zero(const uint32_t a[8]) {
+    uint32_t z = 0;
+    for (int i = 0; i < 8; i++) z |= a[i];
+    return z == 0;
+}
+
+UNUSED_FN static inline int p256_cmp(const uint32_t a[8], const uint32_t b[8]) {
+    for (int i = 7; i >= 0; i--) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+    }
+    return 0;
+}
+
+UNUSED_FN static inline uint32_t p256_add_raw(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint64_t c = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t s = (uint64_t)a[i] + b[i] + c;
+        r[i] = (uint32_t)s;
+        c = s >> 32;
+    }
+    return (uint32_t)c;
+}
+
+UNUSED_FN static inline uint32_t p256_sub_raw(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint64_t bw = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t d = (uint64_t)a[i] - b[i] - bw;
+        r[i] = (uint32_t)d;
+        bw = (d >> 63) & 1u;
+    }
+    return (uint32_t)bw;
+}
+
+UNUSED_FN static inline void p256_cmov(uint32_t dst[8], const uint32_t src[8], int cond) {
+    uint32_t mask = 0u - (uint32_t)(cond != 0);
+    for (int i = 0; i < 8; i++) dst[i] ^= mask & (dst[i] ^ src[i]);
+}
+
+UNUSED_FN static inline void p256_mod_add(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint32_t t[8], c = p256_add_raw(t, a, b);
+    uint32_t u[8], bw = p256_sub_raw(u, t, P256_P);
+    p256_cmov(t, u, (c != 0) || (bw == 0));
+    memcpy(r, t, sizeof t);
+}
+
+UNUSED_FN static inline void p256_mod_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint32_t t[8], bw = p256_sub_raw(t, a, b);
+    uint32_t u[8];
+    p256_add_raw(u, t, P256_P);
+    p256_cmov(t, u, bw != 0);
+    memcpy(r, t, sizeof t);
+}
+
+UNUSED_FN static inline void p256_mod_dbl(uint32_t r[8], const uint32_t a[8]) {
+    p256_mod_add(r, a, a);
+}
+
+UNUSED_FN static inline void p256_mod_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    uint32_t c[16];
+    memset(c, 0, sizeof c);
+    for (int i = 0; i < 8; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; j++) {
+            uint64_t prod = (uint64_t)a[i] * b[j] + c[i + j] + carry;
+            c[i + j] = (uint32_t)prod;
+            carry = prod >> 32;
+        }
+        c[i + 8] = (uint32_t)carry;
+    }
+
+    int64_t acc[8];
+    acc[0] = (int64_t)c[0] + c[8] + c[9] - c[11] - c[12] - c[13] - c[14];
+    acc[1] = (int64_t)c[1] + c[9] + c[10] - c[12] - c[13] - c[14] - c[15];
+    acc[2] = (int64_t)c[2] + c[10] + c[11] - c[13] - c[14] - c[15];
+    acc[3] = (int64_t)c[3] - c[8] - c[9] + 2*(int64_t)c[11] + 2*(int64_t)c[12] + c[13] - c[15];
+    acc[4] = (int64_t)c[4] - c[9] - c[10] + 2*(int64_t)c[12] + 2*(int64_t)c[13] + c[14];
+    acc[5] = (int64_t)c[5] - c[10] - c[11] + 2*(int64_t)c[13] + 2*(int64_t)c[14] + c[15];
+    acc[6] = (int64_t)c[6] - c[8] - c[9] + c[13] + 3*(int64_t)c[14] + 2*(int64_t)c[15];
+    acc[7] = (int64_t)c[7] + c[8] - c[10] - c[11] - c[12] - c[13] + 3*(int64_t)c[15];
+
+    uint32_t t[8];
+    int64_t carry = 0;
+    for (int k = 0; k < 8; k++) {
+        int64_t v = acc[k] + carry;
+        uint32_t lo = (uint32_t)(uint64_t)v;
+        t[k] = lo;
+        carry = (v - (int64_t)(uint64_t)lo) / 4294967296LL;
+    }
+    while (carry > 0) carry -= (int64_t)p256_sub_raw(t, t, P256_P);
+    while (carry < 0) carry += (int64_t)p256_add_raw(t, t, P256_P);
+    if (p256_cmp(t, P256_P) >= 0) p256_sub_raw(t, t, P256_P);
+    memcpy(r, t, sizeof t);
+}
+
+UNUSED_FN static inline void p256_mod_sqr(uint32_t r[8], const uint32_t a[8]) {
+    p256_mod_mul(r, a, a);
+}
+
+UNUSED_FN static inline void p256_mod_inv(uint32_t r[8], const uint32_t a[8]) {
+    uint32_t res[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t tmp[8];
+    for (int i = 255; i >= 0; i--) {
+        p256_mod_sqr(res, res);
+        if ((P256_PM2[i >> 5] >> (i & 31)) & 1u) {
+            p256_mod_mul(tmp, res, a);
+            memcpy(res, tmp, sizeof res);
+        }
+    }
+    memcpy(r, res, sizeof res);
+}
+
+UNUSED_FN static inline int p256_on_curve(const uint32_t x[8], const uint32_t y[8]) {
+    if (p256_cmp(x, P256_P) >= 0 || p256_cmp(y, P256_P) >= 0) return 0;
+    uint32_t y2[8], x2[8], x3[8], x3_3x[8], rhs[8], three_x[8];
+    p256_mod_sqr(y2, y);
+    p256_mod_sqr(x2, x);
+    p256_mod_mul(x3, x2, x);
+    p256_mod_dbl(three_x, x);
+    p256_mod_add(three_x, three_x, x);
+    p256_mod_sub(x3_3x, x3, three_x);
+    p256_mod_add(rhs, x3_3x, P256_B);
+    return p256_cmp(y2, rhs) == 0;
+}
+
+typedef struct { uint32_t X[8], Y[8], Z[8]; } p256_pt_t;
+
+UNUSED_FN static inline void p256_dbl(p256_pt_t *out, const p256_pt_t *p) {
+    if (p256_is_zero(p->Z) || p256_is_zero(p->Y)) {
+        memset(out, 0, sizeof *out);
+        return;
+    }
+    uint32_t delta[8], gamma[8], beta[8], alpha[8], t1[8], t2[8];
+    uint32_t b4[8], b8[8], g2[8], g8[8], X3[8], Y3[8], Z3[8];
+    p256_mod_sqr(delta, p->Z);
+    p256_mod_sqr(gamma, p->Y);
+    p256_mod_mul(beta, p->X, gamma);
+    p256_mod_sub(t1, p->X, delta);
+    p256_mod_add(t2, p->X, delta);
+    p256_mod_mul(alpha, t1, t2);
+    p256_mod_dbl(t1, alpha);
+    p256_mod_add(alpha, t1, alpha);
+
+    p256_mod_dbl(t1, beta);
+    p256_mod_dbl(b4, t1);
+    p256_mod_dbl(b8, b4);
+
+    p256_mod_sqr(X3, alpha);
+    p256_mod_sub(X3, X3, b8);
+
+    p256_mod_add(t1, p->Y, p->Z);
+    p256_mod_sqr(Z3, t1);
+    p256_mod_sub(Z3, Z3, gamma);
+    p256_mod_sub(Z3, Z3, delta);
+
+    p256_mod_sqr(g2, gamma);
+    p256_mod_dbl(t1, g2);
+    p256_mod_dbl(t2, t1);
+    p256_mod_dbl(g8, t2);
+
+    p256_mod_sub(t1, b4, X3);
+    p256_mod_mul(t2, alpha, t1);
+    p256_mod_sub(Y3, t2, g8);
+
+    memcpy(out->X, X3, sizeof X3);
+    memcpy(out->Y, Y3, sizeof Y3);
+    memcpy(out->Z, Z3, sizeof Z3);
+}
+
+UNUSED_FN static inline void p256_add(p256_pt_t *out, const p256_pt_t *p1, const p256_pt_t *p2) {
+    if (p256_is_zero(p1->Z)) { *out = *p2; return; }
+    if (p256_is_zero(p2->Z)) { *out = *p1; return; }
+    uint32_t z1z1[8], z2z2[8], u1[8], u2[8], s1[8], s2[8];
+    uint32_t h[8], r[8], hh[8], hhh[8], v[8], t1[8], t2[8];
+    uint32_t X3[8], Y3[8], Z3[8];
+    p256_mod_sqr(z1z1, p1->Z);
+    p256_mod_sqr(z2z2, p2->Z);
+    p256_mod_mul(u1, p1->X, z2z2);
+    p256_mod_mul(u2, p2->X, z1z1);
+    p256_mod_mul(t1, p2->Z, z2z2);
+    p256_mod_mul(s1, p1->Y, t1);
+    p256_mod_mul(t1, p1->Z, z1z1);
+    p256_mod_mul(s2, p2->Y, t1);
+    p256_mod_sub(h, u2, u1);
+    p256_mod_sub(r, s2, s1);
+    if (p256_is_zero(h)) {
+        if (p256_is_zero(r)) p256_dbl(out, p1);
+        else memset(out, 0, sizeof *out);
+        return;
+    }
+    p256_mod_sqr(hh, h);
+    p256_mod_mul(hhh, h, hh);
+    p256_mod_mul(v, u1, hh);
+
+    p256_mod_sqr(X3, r);
+    p256_mod_sub(X3, X3, hhh);
+    p256_mod_dbl(t1, v);
+    p256_mod_sub(X3, X3, t1);
+
+    p256_mod_sub(t1, v, X3);
+    p256_mod_mul(t2, r, t1);
+    p256_mod_mul(t1, s1, hhh);
+    p256_mod_sub(Y3, t2, t1);
+
+    p256_mod_mul(t1, p1->Z, p2->Z);
+    p256_mod_mul(Z3, t1, h);
+
+    memcpy(out->X, X3, sizeof X3);
+    memcpy(out->Y, Y3, sizeof Y3);
+    memcpy(out->Z, Z3, sizeof Z3);
+}
+
+UNUSED_FN static inline int p256_scalarmul(uint32_t out_x[8], uint32_t out_y[8],
+                                           const uint32_t k[8],
+                                           const uint32_t px[8], const uint32_t py[8]) {
+    p256_pt_t Rpt, Qpt, Tpt;
+    memset(&Rpt, 0, sizeof Rpt);
+    memcpy(Qpt.X, px, sizeof Qpt.X);
+    memcpy(Qpt.Y, py, sizeof Qpt.Y);
+    memset(Qpt.Z, 0, sizeof Qpt.Z);
+    Qpt.Z[0] = 1u;
+
+    for (int i = 255; i >= 0; i--) {
+        p256_dbl(&Rpt, &Rpt);
+        p256_add(&Tpt, &Rpt, &Qpt);
+        uint32_t bit = (k[i >> 5] >> (i & 31)) & 1u;
+        p256_cmov(Rpt.X, Tpt.X, (int)bit);
+        p256_cmov(Rpt.Y, Tpt.Y, (int)bit);
+        p256_cmov(Rpt.Z, Tpt.Z, (int)bit);
+    }
+    if (p256_is_zero(Rpt.Z)) return -1;
+
+    uint32_t zinv[8], z2[8], z3[8];
+    p256_mod_inv(zinv, Rpt.Z);
+    p256_mod_sqr(z2, zinv);
+    p256_mod_mul(z3, z2, zinv);
+    p256_mod_mul(out_x, Rpt.X, z2);
+    p256_mod_mul(out_y, Rpt.Y, z3);
+    memzero(&Rpt, sizeof Rpt);
+    memzero(&Tpt, sizeof Tpt);
+    memzero(zinv, sizeof zinv);
+    memzero(z2, sizeof z2);
+    memzero(z3, sizeof z3);
+    return 0;
+}
 
 UNUSED_FN static inline int ec_gen(unsigned char *priv, int privMax, int *privLen,
                                    unsigned char X[32], unsigned char Y[32]) {
     if (privMax < 32) return -1;
-    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-    if (!k) return -1;
-    if (!EC_KEY_generate_key(k)) { EC_KEY_free(k); return -1; }
-    const EC_POINT *pub = EC_KEY_get0_public_key(k);
-    const EC_GROUP *g   = EC_KEY_get0_group(k);
-    unsigned char pt[65];
-    if (EC_POINT_point2oct(g, pub, POINT_CONVERSION_UNCOMPRESSED, pt, 65, NULL) != 65) {
-        EC_KEY_free(k); return -1;
+    uint32_t d[8], rx[8], ry[8];
+    for (;;) {
+        if (posix_rand_bytes(priv, 32) != 0) {
+            memzero(priv, 32);
+            return -1;
+        }
+        p256_from_be(d, priv);
+        if (!p256_is_zero(d) && p256_cmp(d, P256_N) < 0) break;
     }
-    memcpy(X, pt + 1, 32);
-    memcpy(Y, pt + 33, 32);
-    const BIGNUM *pv = EC_KEY_get0_private_key(k);
-    if (!pv || BN_bn2binpad(pv, priv, 32) != 32) {
-        EC_KEY_free(k); return -1;
-    }
+    int rc = p256_scalarmul(rx, ry, d, P256_GX, P256_GY);
+    memzero(d, sizeof d);
+    if (rc != 0) { memzero(priv, 32); return -1; }
+    p256_to_be(X, rx);
+    p256_to_be(Y, ry);
     *privLen = 32;
-    EC_KEY_free(k);
     return 0;
 }
 
@@ -661,27 +956,16 @@ UNUSED_FN static inline int ec_agree(const unsigned char *priv, int privLen,
                                      const unsigned char X[32], const unsigned char Y[32],
                                      unsigned char out[32]) {
     if (privLen != 32) return -1;
-    int rc = -1;
-    BIGNUM *d = BN_bin2bn(priv, 32, NULL);
-    BIGNUM *bx = BN_bin2bn(X, 32, NULL);
-    BIGNUM *by = BN_bin2bn(Y, 32, NULL);
-    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-    EC_POINT *peer = NULL;
-    if (!d || !bx || !by || !k) goto out;
-    const EC_GROUP *g = EC_KEY_get0_group(k);
-    peer = EC_POINT_new(g);
-    if (!peer) goto out;
-    if (EC_KEY_set_private_key(k, d) != 1) goto out;
-    if (EC_POINT_set_affine_coordinates(g, peer, bx, by, NULL) != 1) goto out;
-    if (EC_POINT_is_at_infinity(g, peer) || EC_POINT_is_on_curve(g, peer, NULL) != 1) goto out;
-    if (ECDH_compute_key(out, 32, peer, k, NULL) != 32) goto out;
-    rc = 0;
-out:
-    if (peer) EC_POINT_free(peer);
-    if (k)    EC_KEY_free(k);
-    if (bx)   BN_free(bx);
-    if (by)   BN_free(by);
-    if (d)    BN_clear_free(d);
+    uint32_t d[8], px[8], py[8], zx[8], zy[8];
+    p256_from_be(d, priv);
+    p256_from_be(px, X);
+    p256_from_be(py, Y);
+    int ok = (!p256_is_zero(d) && p256_cmp(d, P256_N) < 0 && p256_on_curve(px, py));
+    int rc = ok ? p256_scalarmul(zx, zy, d, px, py) : -1;
+    if (rc == 0) p256_to_be(out, zx);
+    memzero(d, sizeof d);
+    memzero(zx, sizeof zx);
+    memzero(zy, sizeof zy);
     return rc;
 }
 #endif
@@ -766,6 +1050,65 @@ UNUSED_FN static inline sock_t tcp_connect(const char *host, int port) {
     }
     freeaddrinfo(res);
     return fd;
+}
+
+/* ---------- NEW: datagram helpers ----------
+ * send_all/recv_all are stream-shaped. UDP needs a peer address and must
+ * tolerate EWOULDBLOCK on a socket that is in the select() read set.
+ * udp_recvfrom(..., NULL) means "don't care where it came from".        */
+UNUSED_FN static inline int udp_sendto(sock_t fd, const char *buf, int len,
+                                       const struct sockaddr_in *to) {
+    if (len <= 0 || !to) return -1;
+#ifdef _WIN32
+    int n = sendto(fd, buf, len, 0, (const struct sockaddr *)to, (int)sizeof(*to));
+    if (n <= 0) return -1;
+#else
+    ssize_t n = sendto(fd, buf, (size_t)len, 0,
+                       (const struct sockaddr *)to, (socklen_t)sizeof(*to));
+    if (n < 0) { if (errno == EINTR) return 0; return -1; }
+#endif
+    return 0;
+}
+
+UNUSED_FN static inline int udp_recvfrom(sock_t fd, char *buf, int len,
+                                         struct sockaddr_in *from) {
+    if (len <= 0) return -1;
+    struct sockaddr_in src;
+    socklen_t sl = sizeof src;
+    memset(&src, 0, sizeof src);
+#ifdef _WIN32
+    int n = recvfrom(fd, buf, len, 0, (struct sockaddr *)&src, &sl);
+    if (n == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR || err == WSAECONNRESET) return 0;
+        return -1;
+    }
+#else
+    ssize_t n = recvfrom(fd, buf, (size_t)len, 0,
+                         (struct sockaddr *)&src, &sl);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        return -1;
+    }
+#endif
+    if (from) *from = src;
+    return (int)n;
+}
+
+UNUSED_FN static inline int udp_resolve_v4(const char *host, int port, struct sockaddr_in *out) {
+    if (!host || !host[0] || port <= 0 || port > 65535 || !out) return -1;
+    memset(out, 0, sizeof *out);
+    out->sin_family = AF_INET;
+    out->sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &out->sin_addr) == 1) return 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -1;
+    out->sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    return 0;
 }
 
 /* ================= websocket framing ================= */
@@ -879,7 +1222,6 @@ UNUSED_FN static inline void accum_free(accum_t *A) {
     A->len = A->cap = 0;
 }
 
-/* reassemble a logical message; >0 payload len, 0 on control frame, <0 on error */
 UNUSED_FN static inline int ws_recv_opsec(sock_t fd, uint64_t *st, accum_t *A, uint8_t *dataop) {
     A->len = 0;
     if (dataop) *dataop = 0;
@@ -961,17 +1303,87 @@ UNUSED_FN static inline void crypt_keystream(const aes_t *k, uint64_t *ctr,
 #define KIND_FWD   1
 #define KIND_SOCKS 2
 
-#define M_OPEN   1     /* c->s [u16 port][u8 kind][u8 hlen][host][u16 tport] */
-#define M_ACK    2     /* s->c [u8 ok][u16 port][u8 kind]                    */
-#define M_NEW    3     /* s->c [u8 kind]  visitor on a server listener        */
-#define M_CHAN   4     /* c->s [u8 kind]  client opened a channel            */
-#define M_DATA   5     /* both   payload                                     */
-#define M_DIAL   6     /* c->s [u8 hlen][host][u16 port]                     */
-#define M_DIALOK 7     /* s->c [u8 ok][u16 port]                             */
-#define M_EOF    8     /* sender finished its stream                         */
-#define M_CLOSE  9
-#define M_AUTH   10    /* c->s token, pre-key phase                          */
-#define M_ERR    11
+#define CMD_TCP    1     /* M_DIAL: connect a TCP peer                      */
+#define CMD_UDP    2     /* M_DIAL: associate a UDP relay                   */
+
+#define M_OPEN    1   /* c->s  remote_t, with_bind: register a listener     */
+#define M_ACK     2   /* s->c  [u8 ok][u16 port][u8 kind] | [u8 ok][u16 id] */
+#define M_NEW     3   /* s->c  remote_t, no bind: visitor on a listener     */
+#define M_CHAN    4   /* c->s  [id]: client opened a channel                */
+#define M_DATA    5   /* both   payload                                     */
+#define M_DIAL    6   /* c->s  [u8 cmd][u8 hlen][host][u16 port]            */
+#define M_DIALOK  7   /* s->c  [u8 ok][u16 port][u8 cmd][optional u8 ip[4]]  */
+#define M_EOF     8   /* sender finished its stream                         */
+#define M_CLOSE   9
+#define M_AUTH    10  /* c->s  token, pre-key phase                         */
+#define M_ERR     11
+#define M_UDATA   12  /* c->s  [u8 hlen][host][u16 port][payload]           */
+                      /* s->c  [payload] — opaque, no header                */
+
+/* ---------- NEW: reverse-remote descriptor ----------
+ * One packer for both directions, so M_OPEN (client->server, carries the
+ * per-remote bind override) and M_NEW (server->client, no bind) cannot drift.
+ *
+ *   [u8 kind][u16 lport][u8 hl][host][u16 tport]  [u8 bl][bind]
+ *
+ * lport 0 => the server binds an ephemeral port and reports it in M_ACK.
+ * kind KIND_SOCKS leaves host/tport empty; KIND_FWD fills both.
+ */
+typedef struct {
+    int      kind;         /* KIND_SOCKS | KIND_FWD */
+    int      lport;        /* listen port on the server; 0 = ephemeral      */
+    int      tport;        /* forward target port (KIND_FWD only)           */
+    char     host[128];    /* forward target host, "" for socks             */
+    char     bind[64];     /* server bind address, "" = server's own default */
+} remote_t;
+
+UNUSED_FN static inline int remote_pack(remote_t *r, unsigned char *b, int cap, int with_bind) {
+    int hl = (int)strlen(r->host);
+    if (hl > 127) hl = 127;
+    int bl = 0;
+    if (with_bind) {
+        bl = (int)strlen(r->bind);
+        if (bl > 63) bl = 63;
+    }
+    int need = 6 + hl + (with_bind ? 1 + bl : 0);
+    if (cap < need) return -1;
+
+    int o = 0;
+    b[o++] = (unsigned char)r->kind;
+    b[o++] = (unsigned char)(r->lport & 0xFF);
+    b[o++] = (unsigned char)((r->lport >> 8) & 0xFF);
+    b[o++] = (unsigned char)hl;
+    if (hl > 0) { memcpy(b + o, r->host, (size_t)hl); o += hl; }
+    b[o++] = (unsigned char)(r->tport & 0xFF);
+    b[o++] = (unsigned char)((r->tport >> 8) & 0xFF);
+    if (with_bind) {
+        b[o++] = (unsigned char)bl;
+        if (bl > 0) { memcpy(b + o, r->bind, (size_t)bl); o += bl; }
+    }
+    return o;
+}
+
+/* Returns 0 on success. The trailing [u8 bl][bind] is optional: M_NEW omits
+ * it, so a short buffer leaves r->bind empty rather than failing. */
+UNUSED_FN static inline int remote_unpack(remote_t *r, const unsigned char *b, int n) {
+    memset(r, 0, sizeof *r);
+    if (n < 6) return -1;
+    r->kind  = (int)b[0];
+    r->lport = (int)b[1] | ((int)b[2] << 8);
+    int hl   = b[3];
+    if (hl > 127) return -1;
+    if (4 + hl + 2 > n) return -1;
+    int cp = hl < (int)sizeof r->host - 1 ? hl : (int)sizeof r->host - 1;
+    if (cp > 0) memcpy(r->host, b + 4, (size_t)cp);
+    r->tport = (int)b[4 + hl] | ((int)b[5 + hl] << 8);
+    int o = 6 + hl;
+    if (n >= o + 1) {
+        int bl = b[o];
+        if (bl > 63) bl = 63;
+        if (bl > 0 && o + 1 + bl <= n) memcpy(r->bind, b + o + 1, (size_t)bl);
+    }
+    return 0;
+}
 
 UNUSED_FN static inline int send_msg(sock_t fd, uint64_t *st, const profile_t *P, crypt_t *c,
                                      uint8_t tag, uint16_t id, const unsigned char *data, int len) {
@@ -989,7 +1401,6 @@ UNUSED_FN static inline int send_msg(sock_t fd, uint64_t *st, const profile_t *P
     return ws_send_opsec(fd, st, P, m, total, 0x1);
 }
 
-/* returns payload length (>=0), -1 close/short, -2 control frame handled */
 UNUSED_FN static inline int recv_msg(sock_t fd, uint64_t *st, accum_t *A, crypt_t *c,
                                      uint8_t *tag, uint16_t *id, unsigned char *out, int max) {
     uint8_t op;
@@ -1024,6 +1435,7 @@ typedef struct {
     int state, body_at, body_len;
     char host[260];
     int  port;
+    int  uassoc;                    /* NEW: request was CMD 0x03 (UDP)      */
     unsigned char mrep[2];
     unsigned char rep[10];
 } socks_t;
@@ -1040,7 +1452,7 @@ typedef struct {
 #define SF_UAUTH  0x08
 
 UNUSED_FN static inline void socks_init(socks_t *s) {
-    memset(s, 0, sizeof *s);
+    memset(s, 0, sizeof *s);          /* also zeroes uassoc */
     s->state = SOCKS_GREET;
     s->rep[0] = 5; s->rep[1] = 0; s->rep[2] = 0; s->rep[3] = 1;
 }
@@ -1090,7 +1502,10 @@ UNUSED_FN static inline int socks_feed(socks_t *s, const unsigned char *d, int n
         if (s->state == SOCKS_REQ) {
             int off = s->at;
             if (s->n < off + 4) break;
-            if (s->buf[off] != 5 || s->buf[off + 1] != 0x01) { s->state = SOCKS_BAD; return SF_BAD; }
+            if (s->buf[off] != 5) { s->state = SOCKS_BAD; return SF_BAD; }
+            int cmd = s->buf[off + 1];
+            if (cmd != 0x01 && cmd != 0x03) { s->state = SOCKS_BAD; return SF_BAD; }
+            s->uassoc = (cmd == 0x03) ? 1 : 0;
             int atyp = s->buf[off + 3], extra;
             if      (atyp == 0x01) extra = 6;
             else if (atyp == 0x03) {
